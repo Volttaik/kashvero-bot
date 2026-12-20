@@ -1,0 +1,774 @@
+import pino, { type Logger } from 'pino';
+import { ApiError, KashveroApi, type BotContext, type BotInvoiceSummary, type BotProductSummary, type EmailResponse } from './api.js';
+import { matchCommand, MENU_ITEMS, type CommandMatch } from './commands.js';
+import {
+  draftNameFromCaption,
+  formatNaira as naira,
+  normalizeConnectionId,
+  parseInvoiceInput,
+  parseMoney,
+  parseProductCaption,
+  parseProductLines,
+} from './parser.js';
+import { SessionStore, type ShopLinkSession } from './sessions.js';
+
+export const NOT_CONNECTED = [
+  'This WhatsApp number is not connected to KashVero yet.',
+  '',
+  'Open KashVero → WhatsApp → Connect WhatsApp. Choose this number and tap Create connection ID. Then send the ID here, for example KV-7K4P-9QMX.',
+].join('\n');
+
+type DeliveryLike = { count: number; delivered: number; configured: boolean };
+
+type ProductMatch = { product?: BotProductSummary; error?: string };
+
+/** Handles one owner message at a time. Kept separate from Baileys so it can be tested. */
+export class BotHandler {
+  private readonly api: KashveroApi;
+  private readonly logger: Logger;
+  private readonly sessions: SessionStore;
+
+  constructor(api: KashveroApi, options: { logger?: Logger; sessions?: SessionStore } = {}) {
+    this.api = api;
+    this.logger = options.logger ?? pino({ level: 'silent' });
+    this.sessions = options.sessions ?? new SessionStore();
+  }
+
+  async handleText(phone: string, text: string): Promise<string | null> {
+    const raw = text.trim();
+    if (!raw) return null;
+    try {
+      // An unconnected owner starts by sending their connection ID from the dashboard.
+      const connectionId = normalizeConnectionId(raw);
+      if (connectionId) return await this.verifyConnection(phone, connectionId);
+
+      const ctx = await this.api.context(phone);
+      const session = this.sessions.get(phone);
+
+      if (session) {
+        if (/^\/?(?:cancel|stop)$/i.test(raw)) {
+          this.sessions.delete(phone);
+          return session.kind === 'shop_link'
+            ? 'Shop Link creation cancelled. Send /menu to see commands.'
+            : 'Invoice link creation cancelled. Send /menu to see commands.';
+        }
+        if (session.kind === 'shop_link') {
+          const done = /^\/?done(?:\s+([\s\S]+))?$/i.exec(raw);
+          if (done) return await this.finishShopLink(ctx, phone, session, done[1]?.trim());
+          const cmd = matchCommand(raw);
+          if (cmd?.name === 'help') return this.menu(ctx.account.businessName, '\nYou are still building a Shop Link. Send /done when ready, or /cancel to stop.');
+          if (cmd) return 'You are building a Shop Link. Send product photos or product lines, then /done <title>. Send /cancel to stop.';
+          return await this.addProductLines(ctx, phone, session, raw);
+        }
+        if (session.kind === 'invoice_link') {
+          const cmd = matchCommand(raw);
+          if (cmd?.name === 'help') return this.menu(ctx.account.businessName, '\nYou are creating an invoice link. Send the details, or /cancel to stop.');
+          if (cmd) return 'You are creating an invoice link. Send the invoice details, or /cancel to stop.';
+          return await this.createInvoiceFromText(ctx, phone, raw);
+        }
+      }
+
+      const cmd = matchCommand(raw);
+      if (!cmd) {
+        return 'I did not understand that. Send /menu to see every command.\nYou can also send a product photo with a caption like "Rice 50kg - 45000".';
+      }
+      return await this.runCommand(cmd, ctx, phone);
+    } catch (error) {
+      return this.errorReply(error);
+    }
+  }
+
+  async handleImage(input: { phone: string; photo: string; caption?: string }): Promise<string | null> {
+    const { phone, photo } = input;
+    const caption = (input.caption ?? '').trim();
+    try {
+      const ctx = await this.api.context(phone);
+      const session = this.sessions.get(phone);
+      if (session?.kind === 'invoice_link') {
+        return 'You are creating an invoice link. Send the invoice details as text, or /cancel first.';
+      }
+
+      const parsed = parseProductCaption(caption);
+      const draft = !parsed;
+      const res = await this.api.createProduct(
+        phone,
+        parsed
+          ? { name: parsed.name, price: parsed.price, stock: parsed.stock ?? 0, photo, draft: false }
+          : { name: draftNameFromCaption(caption), photo, draft: true },
+      );
+      const product = res.product;
+      const name = product?.name ?? parsed?.name ?? 'Draft product';
+
+      if (session?.kind === 'shop_link') {
+        if (product) {
+          session.productIds.push(product.id);
+          if (draft) session.drafts += 1;
+        }
+        const lines: string[] = [];
+        if (parsed) {
+          lines.push(`✅ Added *${name}* — ${naira(parsed.price)}${parsed.stock !== undefined ? ` · stock ${parsed.stock}` : ''}`);
+          lines.push(`Live on your Space Link: ${res.spaceLink}`);
+        } else {
+          lines.push(`📝 Saved *${name}* as a draft. The caption needs a product name and price to publish now.`);
+        }
+        lines.push('');
+        lines.push(`${session.productIds.length} product(s) in this Shop Link${session.drafts ? ` (${session.drafts} draft${session.drafts === 1 ? '' : 's'})` : ''}.`);
+        lines.push('Send more products, or /done <link title> when finished. /cancel stops.');
+        return lines.join('\n');
+      }
+
+      if (parsed) {
+        let message = `✅ Added *${name}* — ${naira(parsed.price)}${parsed.stock !== undefined ? ` · stock ${parsed.stock}` : ''}\nLive on your Space Link: ${res.spaceLink}`;
+        if (res.emails?.count) message += `\n${this.newProductEmailLine(res.emails)}`;
+        return message;
+      }
+      return `📝 Saved *${name}* as a draft. The caption did not include a clear price.\nAdd a price with /price <product> <price>, then publish with /publish <product>.`;
+    } catch (error) {
+      return this.errorReply(error);
+    }
+  }
+
+  private async verifyConnection(phone: string, connectionId: string): Promise<string> {
+    const res = await this.api.verify(connectionId, phone);
+    const a = res.account;
+    const name = a.ownerName.split(' ')[0] || 'there';
+    const lines = [
+      `✅ *Connected!*`,
+      `Welcome ${name} — *${a.businessName}* is now linked to this WhatsApp number.`,
+      '',
+      `Your Space Link: ${a.spaceLink}`,
+    ];
+    if (a.shopLinks.length) {
+      lines.push('Your Shop Links:');
+      for (const link of a.shopLinks.slice(0, 5)) lines.push(`• ${link.title}: ${link.url}`);
+    }
+    lines.push('', this.menu(a.businessName));
+    return lines.join('\n');
+  }
+
+  private async runCommand(cmd: CommandMatch, ctx: BotContext, phone: string): Promise<string> {
+    const arg = cmd.arg.trim();
+    switch (cmd.name) {
+      case 'help':
+        return this.menu(ctx.account.businessName);
+      case 'sales':
+        return this.salesReply(ctx);
+      case 'balance':
+        return this.balanceReply(ctx);
+      case 'owing':
+        return await this.owingReply(phone, ctx);
+      case 'invoices':
+        return await this.invoicesReply(phone, arg);
+      case 'products':
+        return await this.productsReply(phone);
+      case 'stock':
+        return await this.stockReply(phone, arg);
+      case 'add_product':
+        return await this.addProductCommand(phone, arg);
+      case 'price':
+        return await this.priceCommand(phone, arg);
+      case 'publish':
+        return await this.setProductActiveCommand(phone, ctx, arg, true);
+      case 'draft':
+        return await this.setProductActiveCommand(phone, ctx, arg, false);
+      case 'delete_product':
+        return await this.deleteProductCommand(phone, arg);
+      case 'create_shop_link':
+      case 'new_link':
+        if (cmd.name === 'new_link' && arg) return await this.createQuickLink(ctx, phone, arg);
+        return this.startShopLink(phone, arg);
+      case 'links':
+        return await this.linksReply(phone);
+      case 'space':
+        return await this.spaceReply(ctx);
+      case 'pause_link':
+        return await this.setLinkActive(ctx, phone, arg, false);
+      case 'resume_link':
+        return await this.setLinkActive(ctx, phone, arg, true);
+      case 'create_invoice_link':
+        if (!arg) {
+          this.sessions.set(phone, { kind: 'invoice_link', createdAt: Date.now() });
+          return this.invoicePrompt();
+        }
+        return await this.createInvoiceFromText(ctx, phone, arg);
+      case 'invoice_legacy':
+        if (!arg) {
+          this.sessions.set(phone, { kind: 'invoice_link', createdAt: Date.now() });
+          return this.invoicePrompt();
+        }
+        return await this.createInvoiceFromText(ctx, phone, arg);
+      case 'paid':
+        return await this.paidCommand(phone, arg);
+      case 'email_new_product':
+        return await this.emailNewProduct(phone, ctx, arg);
+      case 'email_invoice':
+      case 'email_reminder':
+        return await this.emailInvoiceCommand(phone, ctx, arg, cmd.name === 'email_invoice' ? 'invoice' : 'reminder');
+      default:
+        return this.menu(ctx.account.businessName);
+    }
+  }
+
+  // ---- Money and overview ----
+
+  private salesReply(ctx: BotContext): string {
+    const s = ctx.stats;
+    return [
+      `📊 *Sales today*`,
+      `Money received: ${naira(s.salesToday)}`,
+      `Orders today: ${s.ordersToday}`,
+      `Unpaid invoices: ${s.unpaidCount} (${naira(s.unpaidTotal)})`,
+      `Available balance: ${naira(s.balance)}`,
+      ctx.plan.emailActive ? `Email plan: active${ctx.plan.renewsAt ? ` until ${ctx.plan.renewsAt.slice(0, 10)}` : ''}` : 'Email plan: off',
+    ].join('\n');
+  }
+
+  private balanceReply(ctx: BotContext): string {
+    const s = ctx.stats;
+    const lines = [`💰 *Available balance: ${naira(s.balance)}*`];
+    if (s.pendingWithdrawals > 0) lines.push(`Withdrawals pending: ${naira(s.pendingWithdrawals)}`);
+    if (s.unpaidTotal > 0) lines.push(`Still to collect: ${naira(s.unpaidTotal)} from ${s.unpaidCount} unpaid invoice(s)`);
+    if (s.bankAccounts === 0) lines.push('No bank account added yet. Add one in KashVero to request a payout.');
+    return lines.join('\n');
+  }
+
+  private async owingReply(phone: string, ctx: BotContext): Promise<string> {
+    const res = await this.api.listInvoices(phone, 'unpaid');
+    if (!res.invoices.length) return '✅ No unpaid invoices. Everyone is settled.';
+    const lines = [`💸 *Unpaid invoices* — ${naira(ctx.stats.unpaidTotal)} outstanding`, ''];
+    for (const inv of res.invoices.slice(0, 8)) {
+      lines.push(`• *${inv.invoiceNumber}* — ${inv.customer}: ${naira(inv.total)}${inv.due ? ` · due ${inv.due}` : ''}`);
+      lines.push(`  ${inv.url}`);
+    }
+    if (res.count > 8) lines.push(`…and ${res.count - 8} more. Send /invoices unpaid.`);
+    lines.push('', 'Record a payment with /paid <invoice number> bank|cash|card|ussd.');
+    return lines.join('\n');
+  }
+
+  private async invoicesReply(phone: string, arg: string): Promise<string> {
+    const filter = (arg || 'all').toLowerCase() as 'all' | 'unpaid' | 'paid';
+    if (!['all', 'unpaid', 'paid'].includes(filter)) return 'Use /invoices, /invoices unpaid or /invoices paid.';
+    const res = await this.api.listInvoices(phone, filter);
+    if (!res.invoices.length) return `No invoices found (${filter}). Create one with /create invoice link.`;
+    const lines = [`🧾 *Invoices — ${filter}* (${res.count})`, ''];
+    for (const inv of res.invoices.slice(0, 8)) {
+      const details = inv.participant ? ' · customer details in' : '';
+      lines.push(`• *${inv.invoiceNumber}* — ${inv.customer} — ${naira(inv.total)} — ${inv.status}${details}`);
+      lines.push(`  ${inv.url}`);
+    }
+    if (res.count > 8) lines.push(`…and ${res.count - 8} more.`);
+    return lines.join('\n');
+  }
+
+  // ---- Products ----
+
+  private async productsReply(phone: string): Promise<string> {
+    const res = await this.api.listProducts(phone);
+    if (!res.products.length) {
+      return 'No products yet. Send a product photo with a caption like "Rice 50kg - 45000" or "Ankara fabric | 12000 | 5". Photos without a clear name and price are saved as drafts.';
+    }
+    const active = res.products.filter((p) => p.active);
+    const drafts = res.products.filter((p) => !p.active);
+    const lines = [`📦 *Products* — ${active.length} live · ${drafts.length} draft${drafts.length === 1 ? '' : 's'}`, ''];
+    for (const p of active.slice(0, 15)) {
+      lines.push(`• ${p.name} — ${naira(p.price)} · stock ${p.stock}${p.stock <= 0 ? ' (out)' : ''}`);
+    }
+    if (active.length > 15) lines.push(`…and ${active.length - 15} more live products.`);
+    if (drafts.length) {
+      lines.push('', '📝 *Drafts*');
+      for (const p of drafts.slice(0, 10)) lines.push(`• ${p.name}${p.price > 0 ? ` — ${naira(p.price)}` : ' — no price'}`);
+      if (drafts.length > 10) lines.push(`…and ${drafts.length - 10} more drafts.`);
+      lines.push('Publish a draft with /publish <product> after adding a price.');
+    }
+    lines.push('', `Space Link: ${res.spaceLink}`);
+    return lines.join('\n');
+  }
+
+  private stockView(p: BotProductSummary): string {
+    const lines = [
+      `📦 *${p.name}*`,
+      `Price: ${naira(p.price)}`,
+      `Stock: ${p.stock}${p.stock <= 0 ? ' (out of stock)' : ''}`,
+      p.group && p.group !== 'Ungrouped' ? `Category: ${p.group}` : '',
+      p.active ? 'Status: live on your Space Link' : 'Status: draft (not public yet)',
+    ].filter(Boolean);
+    if (!p.active) lines.push('Use /price <product> <price> if needed, then /publish <product>.');
+    else if (p.stock <= 0) lines.push('Restock with /stock <product> <new stock>.');
+    return lines.join('\n');
+  }
+
+  private async stockReply(phone: string, arg: string): Promise<string> {
+    const list = await this.api.listProducts(phone);
+    const all = list.products;
+    if (!arg) {
+      if (!all.length) return 'No products yet. Send a product photo first.';
+      const low = all.filter((p) => p.active && p.stock <= 10).sort((a, b) => a.stock - b.stock);
+      const out = all.filter((p) => p.active && p.stock <= 0).length;
+      const lines = [`📦 *Stock* — ${all.filter((p) => p.active).length} live · ${all.filter((p) => !p.active).length} drafts · ${out} out of stock`];
+      if (low.length) {
+        lines.push('', 'Low stock:');
+        for (const p of low.slice(0, 10)) lines.push(`• ${p.name}: ${p.stock} left`);
+      } else {
+        lines.push('', 'No low-stock products.');
+      }
+      lines.push('', 'Check one with /stock <product>. Set stock with /stock <product> 20 or /stock <product> = 20.');
+      return lines.join('\n');
+    }
+
+    const explicit = /^set\s+(.+?)\s+(\d+)$/i.exec(arg) ?? /^(.+?)\s*=\s*(\d+)$/.exec(arg);
+    let setName: string | undefined;
+    let newStock: number | undefined;
+
+    if (explicit) {
+      setName = explicit[1].trim();
+      newStock = Number(explicit[2]);
+    } else {
+      const direct = this.findProducts(all, arg);
+      if (direct.length === 1) return this.stockView(direct[0]);
+      if (direct.length > 1) return this.multipleProductsReply(direct);
+      const trailing = /^(.+?)\s+(\d+)$/.exec(arg);
+      if (trailing) {
+        const matches = this.findProducts(all, trailing[1]);
+        if (matches.length === 1) {
+          setName = matches[0].name;
+          newStock = Number(trailing[2]);
+        } else if (matches.length > 1) {
+          return this.multipleProductsReply(matches);
+        }
+      }
+    }
+
+    if (!setName) return `No product matches “${arg}”. Send /products to see your product names.`;
+    const found = this.resolveProduct(all, setName);
+    if (found.error || !found.product) return found.error ?? 'Product not found.';
+    if (newStock === undefined || !Number.isInteger(newStock) || newStock < 0) {
+      return 'Stock must be a whole number, zero or more. Example: /stock rice 20';
+    }
+    const res = await this.api.updateProduct(phone, found.product.id, { stock: newStock });
+    const p = res.product ?? found.product;
+    return `✅ Stock for *${p.name}* updated from ${found.product.stock} to ${p.stock}.\n${p.stock <= 0 ? 'This product is now out of stock.' : p.stock <= 10 ? 'This product is now low on stock.' : 'Stock looks healthy.'}`;
+  }
+
+  private async addProductCommand(phone: string, arg: string): Promise<string> {
+    if (!arg) {
+      return [
+        '📸 *Add a product*',
+        'Send a photo with a caption that has the name and price:',
+        '• Golden Penny Rice 50kg - 45000',
+        '• Ankara fabric | 12000 | 5',
+        '• Rice 50kg price 45000 stock 10',
+        '',
+        'Photos without a clear name and price are saved as drafts.',
+        'You can also type /add product Name | price | stock without a photo.',
+      ].join('\n');
+    }
+    const { items, failed } = parseProductLines(arg);
+    if (!items.length) {
+      return 'Add a price to the product. Example: /add product Ankara fabric | 12000 | 5';
+    }
+    const added: string[] = [];
+    const errors: string[] = [];
+    for (const item of items) {
+      try {
+        const res = await this.api.createProduct(phone, {
+          name: item.name,
+          price: item.price,
+          stock: item.stock ?? 0,
+          draft: false,
+        });
+        if (res.product) added.push(`• ${res.product.name} — ${naira(item.price)}${item.stock !== undefined ? ` · stock ${item.stock}` : ''}`);
+      } catch (error) {
+        if (error instanceof ApiError && (error.status === 403 || error.status === 0)) throw error;
+        errors.push(`• ${item.name}: ${error instanceof Error ? error.message : 'could not add'}`);
+      }
+    }
+    const lines = added.length ? [`✅ Added ${added.length} product(s):`, ...added] : ['No products were added.'];
+    if (errors.length) lines.push('', 'Could not add:', ...errors);
+    if (failed.length) lines.push('', 'Skipped lines with no clear product and price:', ...failed.slice(0, 5).map((line) => `• ${line}`));
+    const list = await this.api.listProducts(phone).catch(() => null);
+    if (list) lines.push('', `Space Link: ${list.spaceLink}`);
+    return lines.join('\n');
+  }
+
+  private async priceCommand(phone: string, arg: string): Promise<string> {
+    if (!arg) return 'Use: /price <product> <new price>. Example: /price Rice 50kg 48000';
+    const match = /^(.*?)[\s=]+((?:₦\s*|NGN\s*|N\s*)?\d[\d,]*(?:\.\d+)?\s*k?)$/i.exec(arg);
+    if (!match || !match[1].trim()) return 'Use: /price <product> <new price>. Example: /price Rice 50kg 48000';
+    const price = parseMoney(match[2]);
+    if (price == null || price <= 0) return 'Enter a price above zero. Example: /price Rice 50kg 48000';
+    const list = await this.api.listProducts(phone);
+    const found = this.resolveProduct(list.products, match[1].trim());
+    if (found.error || !found.product) return found.error ?? 'Product not found.';
+    const res = await this.api.updateProduct(phone, found.product.id, { price });
+    const p = res.product ?? found.product;
+    return `✅ Price for *${p.name}* updated to ${naira(price)}.${p.active ? '' : '\nIt is still a draft. Use /publish <product> to make it live.'}`;
+  }
+
+  private async setProductActiveCommand(phone: string, ctx: BotContext, arg: string, active: boolean): Promise<string> {
+    if (!arg) return active ? 'Use: /publish <product>. Example: /publish Ankara fabric' : 'Use: /draft <product>. Example: /draft Ankara fabric';
+    const list = await this.api.listProducts(phone);
+    const found = this.resolveProduct(list.products, arg);
+    if (found.error || !found.product) return found.error ?? 'Product not found.';
+    const p = found.product;
+    if (active) {
+      if (p.active) return `*${p.name}* is already live on your Space Link:\n${list.spaceLink}`;
+      if (!(p.price > 0)) return `*${p.name}* has no price yet. Set one first: /price ${p.name} 5000`;
+      const res = await this.api.updateProduct(phone, p.id, { active: true });
+      const updated = res.product ?? p;
+      return `✅ Published *${updated.name}* — now live on your Space Link:\n${res.spaceLink || list.spaceLink}`;
+    }
+    if (!p.active) return `*${p.name}* is already a draft and not public.`;
+    await this.api.updateProduct(phone, p.id, { active: false });
+    return `📝 *${p.name}* moved to drafts. It is hidden from your Space Link and Shop Links until you publish it again.`;
+  }
+
+  private async deleteProductCommand(phone: string, arg: string): Promise<string> {
+    if (!arg) return 'Use: /delete <product>. Example: /delete Ankara fabric';
+    const list = await this.api.listProducts(phone);
+    const found = this.resolveProduct(list.products, arg);
+    if (found.error || !found.product) return found.error ?? 'Product not found.';
+    await this.api.deleteProduct(phone, found.product.id);
+    return `🗑️ Deleted *${found.product.name}* from your catalog and Shop Links.`;
+  }
+
+  // ---- Shop Link collection flow ----
+
+  private startShopLink(phone: string, title: string): string {
+    const cleanTitle = title.trim();
+    this.sessions.set(phone, {
+      kind: 'shop_link',
+      title: cleanTitle || undefined,
+      productIds: [],
+      drafts: 0,
+      createdAt: Date.now(),
+    });
+    const lines = [
+      cleanTitle ? `🛍 *Create Shop Link: ${cleanTitle}*` : '🛍 *Create Shop Link*',
+      '',
+      'Send the products for this link now.',
+      '',
+      '📸 *Photos* — send one or many with a caption:',
+      '• Golden Penny Rice 50kg - 45000',
+      '• Ankara fabric | 12000 | 5',
+      '',
+      '📝 *Text list* — one product per line:',
+      '• Rice 50kg - 45000',
+      '• Beans 5kg | 9500 | 10',
+      '',
+      'Photos without a name or price are saved as drafts.',
+      '',
+      'When finished, send /done <link title> (or /done to use the current title).',
+      'Send /cancel to stop.',
+    ];
+    return lines.join('\n');
+  }
+
+  private async addProductLines(ctx: BotContext, phone: string, session: ShopLinkSession, raw: string): Promise<string> {
+    const { items, failed } = parseProductLines(raw);
+    if (!items.length) {
+      return [
+        'I need a product name and price on each line.',
+        'Example: Rice 50kg - 45000',
+        'Or send a photo with the caption "Rice 50kg - 45000".',
+        '',
+        'Send /done <link title> when finished, or /cancel to stop.',
+      ].join('\n');
+    }
+    const added: string[] = [];
+    const errors: string[] = [];
+    for (const item of items) {
+      try {
+        const res = await this.api.createProduct(phone, {
+          name: item.name,
+          price: item.price,
+          stock: item.stock ?? 0,
+          draft: false,
+        });
+        if (res.product) {
+          session.productIds.push(res.product.id);
+          added.push(`• ${res.product.name} — ${naira(item.price)}${item.stock !== undefined ? ` · stock ${item.stock}` : ''}`);
+        }
+      } catch (error) {
+        if (error instanceof ApiError && (error.status === 403 || error.status === 0)) throw error;
+        errors.push(`• ${item.name}: ${error instanceof Error ? error.message : 'could not add'}`);
+      }
+    }
+    const lines: string[] = [];
+    if (added.length) lines.push(`✅ Added ${added.length} product(s) to your Space Link:`, ...added);
+    else lines.push('No products were added.');
+    if (errors.length) lines.push('', 'Could not add:', ...errors);
+    if (failed.length) lines.push('', 'Skipped lines with no clear product and price:', ...failed.slice(0, 5).map((line) => `• ${line}`));
+    lines.push('', `${session.productIds.length} product(s) in this Shop Link${session.drafts ? ` (${session.drafts} draft${session.drafts === 1 ? '' : 's'})` : ''}.`);
+    lines.push('Send more products, or /done <link title> when finished. /cancel stops.');
+    return lines.join('\n');
+  }
+
+  private async finishShopLink(ctx: BotContext, phone: string, session: ShopLinkSession, doneTitle?: string): Promise<string> {
+    if (!session.productIds.length) {
+      return 'No products yet for this Shop Link. Send product photos or a product list first, or /cancel to stop.';
+    }
+    const title = (doneTitle || session.title || 'Shop Link').trim();
+    if (title.length < 2) return 'Give the Shop Link a name: /done Christmas Deals';
+    if (title.length > 60) return 'Keep the Shop Link name under 60 characters.';
+    try {
+      const res = await this.api.createLink(phone, { title, productIds: session.productIds });
+      this.sessions.delete(phone);
+      const lines = [
+        `✅ *Shop Link created: ${res.link.title}*`,
+        res.link.url,
+        `${res.products} product(s) included.`,
+      ];
+      if (res.draftsInLink > 0) {
+        lines.push(`${res.draftsInLink} draft(s) are hidden until you publish them with /publish <product>.`);
+      }
+      lines.push('Share this link with your customers.');
+      return lines.join('\n');
+    } catch (error) {
+      // Keep the session so the owner can fix the title and try /done again.
+      return this.errorReply(error, ctx);
+    }
+  }
+
+  private async createQuickLink(ctx: BotContext, phone: string, title: string): Promise<string> {
+    try {
+      const res = await this.api.createLink(phone, { title });
+      const lines = [`✅ *Shop Link created: ${res.link.title}*`, res.link.url, `${res.products} product(s) included.`];
+      if (res.draftsInLink > 0) lines.push(`${res.draftsInLink} draft(s) are hidden until you publish them.`);
+      return lines.join('\n');
+    } catch (error) {
+      return this.errorReply(error, ctx);
+    }
+  }
+
+  private async linksReply(phone: string): Promise<string> {
+    const res = await this.api.listLinks(phone);
+    const lines = [`🔗 *Your links*`, `Space Link (${res.spaceLink.activeProducts} live · ${res.spaceLink.draftProducts} drafts):`, res.spaceLink.url, ''];
+    if (res.links.length) {
+      lines.push('Shop Links:');
+      for (const link of res.links) {
+        lines.push(`• ${link.title} — ${link.active ? 'Open' : 'Paused'} · ${link.productCount} product(s)`);
+        lines.push(`  ${link.url}`);
+      }
+    } else {
+      lines.push('No Shop Links yet. Use /create shop link to make one.');
+    }
+    return lines.join('\n');
+  }
+
+  private async spaceReply(ctx: BotContext): Promise<string> {
+    const res = await this.api.listLinks(ctx.account.phone);
+    return [
+      `🔗 *Space Link — ${ctx.account.businessName}*`,
+      res.spaceLink.url,
+      `${res.spaceLink.activeProducts} live product(s)${res.spaceLink.draftProducts ? ` · ${res.spaceLink.draftProducts} draft(s)` : ''}`,
+      res.spaceLink.draftProducts ? 'Drafts stay hidden until you publish them.' : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  private async setLinkActive(ctx: BotContext, phone: string, arg: string, active: boolean): Promise<string> {
+    if (!arg) return active ? 'Use: /resume link <title>. Example: /resume link Christmas' : 'Use: /pause link <title>. Example: /pause link Christmas';
+    const list = await this.api.listLinks(phone);
+    const q = arg.toLowerCase();
+    const exact = list.links.filter((l) => l.title.toLowerCase() === q);
+    const matches = exact.length ? exact : list.links.filter((l) => l.title.toLowerCase().includes(q));
+    if (!matches.length) return `No Shop Link matches “${arg}”. Send /links to see your Shop Links.`;
+    if (matches.length > 1) return `More than one Shop Link matches:\n${matches.map((l) => `• ${l.title}`).join('\n')}\nSend the full title.`;
+    const link = matches[0];
+    if (link.active === active) return active ? `*${link.title}* is already open.` : `*${link.title}* is already paused.`;
+    try {
+      const res = await this.api.updateLink(phone, link.id, { active });
+      const updated = res.link ?? link;
+      return active
+        ? `▶️ Resumed *${updated.title}*:\n${updated.url}`
+        : `⏸️ Paused *${updated.title}*. Customers cannot open it until you resume it with /resume link ${updated.title}.`;
+    } catch (error) {
+      return this.errorReply(error, ctx);
+    }
+  }
+
+  // ---- Invoices ----
+
+  private invoicePrompt(): string {
+    return [
+      '🧾 *Create invoice link*',
+      '',
+      'Send the invoice details in one message:',
+      'Tunde Adeyemi | Rice 50kg | 45000 | 2026-12-31',
+      '',
+      '• Customer name and due date are optional.',
+      '• Tunde Adeyemi | 45000',
+      '• 45000 (the customer fills their name on the link)',
+      '',
+      'The invoice is created as *unpaid*. The link lets your customer fill in their contact and delivery details.',
+      'Send /cancel to stop.',
+    ].join('\n');
+  }
+
+  private async createInvoiceFromText(ctx: BotContext, phone: string, raw: string): Promise<string> {
+    const parsed = parseInvoiceInput(raw);
+    if (!parsed.ok) {
+      return `⚠️ ${parsed.error}\nExample: Tunde Adeyemi | Rice 50kg | 45000 | 2026-12-31`;
+    }
+    const inv = parsed.invoice;
+    try {
+      const res = await this.api.createInvoice(phone, {
+        customerName: inv.customerName,
+        itemName: inv.itemName,
+        amount: inv.amount,
+        dueDate: inv.dueDate,
+      });
+      this.sessions.delete(phone);
+      return [
+        `🧾 *Invoice ${res.invoice.invoiceNumber} created*`,
+        `Customer: ${res.invoice.customer}`,
+        `Item: ${inv.itemName}${inv.amount !== res.invoice.total ? ` (${naira(inv.amount)})` : ''}`,
+        `Amount: ${naira(res.invoice.total)}`,
+        `Status: Unpaid`,
+        ...(inv.dueDate ? [`Due: ${inv.dueDate}`] : []),
+        '',
+        'Send this link to your customer:',
+        res.link,
+        '',
+        'They can open it to fill in their details. The invoice stays unpaid until you record payment with /paid.',
+      ].join('\n');
+    } catch (error) {
+      // Keep the session open so the owner can retry after fixing the details.
+      return this.errorReply(error, ctx);
+    }
+  }
+
+  private async paidCommand(phone: string, arg: string): Promise<string> {
+    if (!arg) return 'Use: /paid INV-1001 [bank|cash|card|ussd]. Example: /paid INV-1001 bank';
+    const tokens = arg.split(/\s+/);
+    const ref = tokens[0];
+    const rest = tokens.slice(1).join(' ').toLowerCase();
+    let method: 'Bank transfer' | 'Cash' | 'Card' | 'USSD' = 'Bank transfer';
+    if (rest.includes('cash')) method = 'Cash';
+    else if (rest.includes('card')) method = 'Card';
+    else if (rest.includes('ussd')) method = 'USSD';
+    else if (rest.includes('bank') || rest.includes('transfer') || rest === '') method = 'Bank transfer';
+    else return 'Unknown payment method. Use bank, cash, card or ussd. Example: /paid INV-1001 cash';
+
+    const found = await this.findInvoice(phone, ref);
+    if ('error' in found) return found.error;
+    const inv = found.invoice;
+    if (inv.status === 'Paid') return `✅ Invoice ${inv.invoiceNumber} is already paid.`;
+    if (inv.status === 'Cancelled') return `Invoice ${inv.invoiceNumber} was cancelled. It cannot be marked paid.`;
+    const res = await this.api.markPaid(phone, inv.id, method);
+    return `✅ Invoice *${res.invoice.invoiceNumber}* marked paid (${method}) — ${naira(res.invoice.total)}.`;
+  }
+
+  private async emailNewProduct(phone: string, ctx: BotContext, arg: string): Promise<string> {
+    const list = await this.api.listProducts(phone);
+    const active = list.products.filter((p) => p.active);
+    if (!active.length) return 'No live products yet. Send a product photo first, then send /email new product.';
+    let product = active[0];
+    if (arg) {
+      const matches = this.findProducts(active, arg);
+      if (!matches.length) return `No live product matches “${arg}”.`;
+      if (matches.length > 1) return this.multipleProductsReply(matches);
+      product = matches[0];
+    }
+    const res = await this.api.sendEmail(phone, { kind: 'product-update', productId: product.id });
+    if (res.recipientCount === 0) return 'No customers have an email address yet. Add emails to your customers first.';
+    return [`📧 *New product email: ${product.name}*`, `Customers: ${res.recipientCount}`, this.emailDeliveryText(res)].join('\n');
+  }
+
+  private async emailInvoiceCommand(phone: string, ctx: BotContext, arg: string, kind: 'invoice' | 'reminder'): Promise<string> {
+    if (!arg) return kind === 'invoice' ? 'Use: /email invoice INV-1001' : 'Use: /email reminder INV-1001';
+    const found = await this.findInvoice(phone, arg.split(/\s+/)[0]);
+    if ('error' in found) return found.error;
+    const inv = found.invoice;
+    if (inv.status === 'Cancelled') return `Invoice ${inv.invoiceNumber} was cancelled.`;
+    const res = await this.api.sendEmail(phone, { kind, orderId: inv.id });
+    const label = kind === 'invoice' ? 'Invoice email' : 'Payment reminder';
+    return [`📧 *${label}: ${inv.invoiceNumber}*`, `Customer: ${inv.customer}`, this.emailDeliveryText(res)].join('\n');
+  }
+
+  private emailDeliveryText(res: EmailResponse): string {
+    if (!res.configured) {
+      return 'Resend is not connected (RESEND_API_KEY is missing), so the message(s) are saved in “Messages sent” only.';
+    }
+    if (res.delivered >= res.recipientCount && res.recipientCount > 0) return `Resend delivered ${res.delivered} email(s).`;
+    if (res.delivered > 0) return `Resend delivered ${res.delivered} of ${res.recipientCount} email(s). Check the rest in Messages sent.`;
+    return 'Resend is connected, but the send failed. The message(s) are saved in “Messages sent”. Check the website logs.';
+  }
+
+  private newProductEmailLine(emails: DeliveryLike): string {
+    if (emails.configured && emails.delivered > 0) return `📧 Emailed ${emails.delivered} customer(s) about the new product.`;
+    return `📧 ${emails.count} email(s) saved in “Messages sent” (email delivery is not connected).`;
+  }
+
+  // ---- Helpers ----
+
+  private menu(businessName?: string, extra?: string): string {
+    const lines = [
+      `*KashVero Assistant${businessName ? ` — ${businessName}` : ''}*`,
+      '',
+      'Send a product photo with a caption like "Rice 50kg - 45000" or "Ankara fabric | 12000 | 5". Photos without a clear name and price are saved as drafts.',
+      '',
+    ];
+    for (const item of MENU_ITEMS) lines.push(`${item.command} — ${item.description}`);
+    lines.push(
+      '',
+      'More product commands: /add product, /price, /publish, /draft, /delete product',
+      'More invoice commands: /invoices unpaid, /paid INV-1001 bank',
+      'More link commands: /space, /links, /pause link <title>, /resume link <title>',
+    );
+    if (extra) lines.push('', extra.trim());
+    return lines.join('\n');
+  }
+
+  private findProducts(products: BotProductSummary[], query: string): BotProductSummary[] {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const exact = products.filter((p) => p.name.toLowerCase() === q);
+    if (exact.length) return exact;
+    return products.filter((p) => p.name.toLowerCase().includes(q));
+  }
+
+  private resolveProduct(products: BotProductSummary[], query: string): ProductMatch {
+    const matches = this.findProducts(products, query);
+    if (!matches.length) {
+      const hint = products.length ? ' Send /products to see your product names.' : ' Add a product first with a photo.';
+      return { error: `No product matches “${query}”.${hint}` };
+    }
+    if (matches.length > 1) return { error: this.multipleProductsReply(matches) };
+    return { product: matches[0] };
+  }
+
+  private multipleProductsReply(matches: BotProductSummary[]): string {
+    return `More than one product matches:\n${matches.slice(0, 8).map((p) => `• ${p.name}`).join('\n')}\nSend the full product name.`;
+  }
+
+  private async findInvoice(
+    phone: string,
+    ref: string,
+  ): Promise<{ invoice: BotInvoiceSummary } | { error: string }> {
+    const clean = ref.trim();
+    if (!clean) return { error: 'Send an invoice number, for example INV-1001.' };
+    const res = await this.api.listInvoices(phone, 'all');
+    const upper = clean.toUpperCase();
+    const digits = clean.replace(/[^\d]/g, '');
+    const found =
+      res.invoices.find((inv) => inv.id === clean) ??
+      res.invoices.find((inv) => inv.invoiceNumber.toUpperCase() === upper) ??
+      (digits && /^(?:INV-?)?\d+$/i.test(clean) ? res.invoices.find((inv) => String(inv.number) === String(Number(digits))) : undefined);
+    if (!found) return { error: `No invoice matches “${clean}”. Send /invoices to see your invoice numbers.` };
+    return { invoice: found };
+  }
+
+  private errorReply(error: unknown, ctx?: BotContext): string {
+    if (error instanceof ApiError) {
+      if (error.upgradeRequired) {
+        return `⚠️ ${error.message}\n\nTurn on the Email plan in your KashVero dashboard: ${ctx?.plan.upgradeUrl ?? 'Dashboard → Email plan'}`;
+      }
+      if (error.status === 403) return NOT_CONNECTED;
+      return `⚠️ ${error.message}`;
+    }
+    this.logger.error({ err: error instanceof Error ? error.message : String(error) }, 'bot handler error');
+    return 'Something went wrong on my side. Please try again in a moment.';
+  }
+}

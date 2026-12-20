@@ -1,0 +1,6 @@
+declare module 'qrcode-terminal' {
+  type GenerateOptions = { small?: boolean };
+  export function generate(text: string, options?: GenerateOptions, callback?: (qrcode: string) => void): void;
+  const qrcode: { generate: typeof generate };
+  export default qrcode;
+}
