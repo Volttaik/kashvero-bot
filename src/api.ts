@@ -152,6 +152,50 @@ export type EmailResponse = {
   planEmailActive: boolean;
 };
 
+export type BotPresenceStatus =
+  | 'starting'
+  | 'qr'
+  | 'pairing'
+  | 'connecting'
+  | 'connected'
+  | 'disconnected'
+  | 'logged_out'
+  | 'error'
+  | 'offline';
+
+export type BotPresenceState = {
+  status: BotPresenceStatus;
+  phone: string | null;
+  pushName: string | null;
+  qr: string | null;
+  qrUpdatedAt: string | null;
+  pairingCode: string | null;
+  pairingPhone: string | null;
+  lastError: string | null;
+  connectedAt: string | null;
+};
+
+export type BotControlCommandType = 'connect_qr' | 'connect_pairing' | 'logout' | 'restart' | 'send_message';
+
+export type BotControlCommand = {
+  id: string;
+  type: BotControlCommandType;
+  payload: Record<string, string>;
+  status: string;
+  result: string | null;
+  created: string;
+  completed: string | null;
+};
+
+export type BotMessageLogInput = {
+  direction: 'in' | 'out';
+  phone: string;
+  name?: string | null;
+  kind?: string;
+  body: string;
+  at?: string;
+};
+
 export class KashveroApi {
   private readonly baseUrl: string;
   private readonly apiKey: string;
@@ -283,5 +327,29 @@ export class KashveroApi {
       method: 'POST',
       body: { phone, ...input },
     });
+  }
+
+  /** Reports the bot's live WhatsApp connection state to the console. */
+  heartbeat(state: BotPresenceState): Promise<{ ok: true; runtime: unknown }> {
+    return this.request('/api/bot/runtime/heartbeat', { method: 'POST', body: state });
+  }
+
+  /** Reads the next operator command queued from the bot console. */
+  async nextCommand(): Promise<BotControlCommand | null> {
+    const data = await this.request<{ command: BotControlCommand | null }>('/api/bot/runtime/commands');
+    return data.command ?? null;
+  }
+
+  /** Marks an operator command as done or failed. */
+  completeCommand(id: string, ok: boolean, result: string): Promise<{ ok: true }> {
+    return this.request(`/api/bot/runtime/commands/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: { ok, result },
+    });
+  }
+
+  /** Adds an inbound or outbound WhatsApp message to the console log. */
+  logMessage(input: BotMessageLogInput): Promise<{ ok: true; id: string }> {
+    return this.request('/api/bot/runtime/log', { method: 'POST', body: input });
   }
 }

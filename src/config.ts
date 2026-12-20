@@ -10,6 +10,8 @@ export type BotConfig = {
   pairingNumber?: string;
   photoMaxSize: number;
   botNumber?: string;
+  heartbeatMs: number;
+  commandPollMs: number;
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
@@ -41,6 +43,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
   const rawBotNumber = (env.KASHERVO_WHATSAPP_NUMBER ?? '').trim();
   const botNumber = rawBotNumber ? normalizePhone(rawBotNumber) ?? undefined : undefined;
 
+  const heartbeatRaw = Number(env.BOT_HEARTBEAT_MS ?? 4000);
+  const heartbeatMs = Number.isFinite(heartbeatRaw) ? Math.max(1000, Math.min(20_000, Math.round(heartbeatRaw))) : 4000;
+  const pollRaw = Number(env.BOT_COMMAND_POLL_MS ?? 2000);
+  const commandPollMs = Number.isFinite(pollRaw) ? Math.max(1000, Math.min(15_000, Math.round(pollRaw))) : 2000;
+
   return {
     apiUrl,
     apiKey,
@@ -49,5 +56,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
     pairingNumber,
     photoMaxSize,
     botNumber,
+    heartbeatMs,
+    commandPollMs,
   };
 }
