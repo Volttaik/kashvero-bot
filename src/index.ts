@@ -1,4 +1,6 @@
 import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
@@ -13,7 +15,7 @@ import qrcode from 'qrcode-terminal';
 import sharp from 'sharp';
 import { KashveroApi, type BotControlCommand, type BotMessageLogInput, type BotPresenceState } from './api.js';
 import { loadConfig } from './config.js';
-import { BotHandler } from './handler.js';
+import { BotHandler, type BotReply, type BotReplyImage } from './handler.js';
 import { normalizePhone } from './parser.js';
 
 const config = loadConfig();
@@ -183,6 +185,90 @@ async function sendLoggedText(sock: BotSocket, jid: string, phone: string, text:
   logMessage({ direction: 'out', phone, kind, body: text });
 }
 
+const LOGO_CANDIDATES = [
+  path.resolve(process.cwd(), 'assets', 'kashvero-logo.png'),
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'kashvero-logo.png'),
+];
+let logoCache: Buffer | null | undefined;
+
+async function loadBotLogo(): Promise<Buffer | null> {
+  if (logoCache !== undefined) return logoCache;
+  for (const candidate of LOGO_CANDIDATES) {
+    try {
+      logoCache = await fs.readFile(candidate);
+      return logoCache;
+    } catch {
+      // Try the next location.
+    }
+  }
+  logoCache = null;
+  return null;
+}
+
+/** Sends a product image URL (or data URL) as a WhatsApp photo. */
+async function imageSource(url: string): Promise<Buffer | { url: string }> {
+  if (url.startsWith('data:')) {
+    const base64 = url.split(',')[1] ?? '';
+    return Buffer.from(base64, 'base64');
+  }
+  return { url };
+}
+
+async function sendLoggedImage(
+  sock: BotSocket,
+  jid: string,
+  phone: string,
+  image: Buffer | { url: string },
+  caption: string,
+  kind = 'image',
+): Promise<void> {
+  await sock.sendMessage(jid, { image, caption: caption || undefined });
+  logMessage({ direction: 'out', phone, kind, body: caption ? `[Photo] ${caption}` : '[Photo]' });
+}
+
+async function sendReply(sock: BotSocket, jid: string, phone: string, reply: BotReply): Promise<void> {
+  if (typeof reply === 'string') {
+    await sendLoggedText(sock, jid, phone, reply);
+    return;
+  }
+
+  const text = (reply.text ?? '').trim();
+  let textSent = false;
+
+  if (reply.logo) {
+    const logo = await loadBotLogo();
+    if (logo) {
+      try {
+        // WhatsApp captions are limited, so long menus go in a second message after the logo.
+        if (text && text.length <= 900) {
+          await sendLoggedImage(sock, jid, phone, logo, text, 'reply');
+          textSent = true;
+        } else {
+          await sendLoggedImage(sock, jid, phone, logo, 'KashVero', 'reply');
+        }
+      } catch (error) {
+        logger.warn({ err: errorText(error) }, 'Could not send the KashVero logo image');
+      }
+    }
+  }
+
+  if (text && !textSent) await sendLoggedText(sock, jid, phone, text);
+
+  for (const item of reply.images ?? []) {
+    try {
+      await sendProductImage(sock, jid, phone, item);
+    } catch (error) {
+      logger.warn({ err: errorText(error) }, 'Could not send a product image');
+      const label = item.caption?.split(' — ')[0] || 'a product';
+      await sendLoggedText(sock, jid, phone, `⚠️ Could not send the photo for ${label}.`, 'error');
+    }
+  }
+}
+
+async function sendProductImage(sock: BotSocket, jid: string, phone: string, item: BotReplyImage): Promise<void> {
+  await sendLoggedImage(sock, jid, phone, await imageSource(item.url), item.caption ?? '');
+}
+
 /** Resizes a WhatsApp photo and turns it into a JPEG data URL for the website (which stores it in R2). */
 async function photoDataUrl(buffer: Buffer, maxSize: number): Promise<string> {
   const jpeg = await sharp(buffer)
@@ -239,7 +325,7 @@ async function processMessage(sock: BotSocket, msg: WAMessage): Promise<void> {
       );
       const dataUrl = await photoDataUrl(buffer, config.photoMaxSize);
       const reply = await handler.handleImage({ phone, photo: dataUrl, caption });
-      if (reply) await sendLoggedText(sock, jid, phone, reply);
+      if (reply) await sendReply(sock, jid, phone, reply);
     } catch (error) {
       logger.error({ err: errorText(error) }, 'Could not handle image message');
       await sendLoggedText(sock, jid, phone, '⚠️ I could not read that photo. Please send it again as a normal photo.', 'error');
@@ -262,7 +348,7 @@ async function processMessage(sock: BotSocket, msg: WAMessage): Promise<void> {
   }
   logMessage({ direction: 'in', phone, name: senderName, kind: 'text', body: text });
   const reply = await handler.handleText(phone, text);
-  if (reply) await sendLoggedText(sock, jid, phone, reply);
+  if (reply) await sendReply(sock, jid, phone, reply);
 }
 
 // ---- Session management ----

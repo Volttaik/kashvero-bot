@@ -165,6 +165,15 @@ export function parseProductCaption(raw: string | null | undefined): ParsedProdu
   return null;
 }
 
+/** Reads captions that ask to save a photo as a draft, e.g. "draft" or "draft Ankara". */
+export function parseDraftCaption(raw: string | null | undefined): { name?: string } | null {
+  const text = (raw ?? '').trim();
+  const match = /^\/?draft\b[\s:,-]*(.*)$/i.exec(text);
+  if (!match) return null;
+  const rest = cleanName(match[1] ?? '');
+  return rest.length >= 2 ? { name: rest.slice(0, 60) } : {};
+}
+
 /** Uses the caption as a draft product name when there is no clear price. */
 export function draftNameFromCaption(raw: string | null | undefined): string | undefined {
   const first = (raw ?? '').split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? '';

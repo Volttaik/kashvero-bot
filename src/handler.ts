@@ -1,12 +1,13 @@
 import pino, { type Logger } from 'pino';
 import { ApiError, KashveroApi, type BotContext, type BotInvoiceSummary, type BotProductSummary, type EmailResponse } from './api.js';
-import { matchCommand, MENU_ITEMS, type CommandMatch } from './commands.js';
+import { matchCommand, MENU_ALIASES, MENU_ITEMS, MENU_SECTIONS, type CommandMatch } from './commands.js';
 import {
   draftNameFromCaption,
   formatNaira as naira,
   normalizeConnectionId,
   parseInvoiceInput,
   parseMoney,
+  parseDraftCaption,
   parseProductCaption,
   parseProductLines,
 } from './parser.js';
@@ -17,6 +18,18 @@ export const NOT_CONNECTED = [
   '',
   'Open KashVero → WhatsApp → Connect WhatsApp. Choose this number and tap Create connection ID. Then send the ID here, for example KV-7K4P-9QMX.',
 ].join('\n');
+
+export const GREETING = [
+  'Hello 👋 This is the KashVero WhatsApp bot service.',
+  '',
+  'Send your bot ID to get connected, for example KV-7K4P-9QMX.',
+  'You can find your bot ID in KashVero → WhatsApp → Connect WhatsApp.',
+].join('\n');
+
+const GREETING_RE = /^(?:hi+|hello+|hey+|hiya|howdy|good\s+(?:morning|afternoon|evening))(?:[\s,!.]*(?:there|kashvero|bot))?[!.]*$/i;
+
+export type BotReplyImage = { url: string; caption?: string };
+export type BotReply = string | { text?: string; logo?: boolean; images?: BotReplyImage[] };
 
 type DeliveryLike = { count: number; delivered: number; configured: boolean };
 
@@ -34,10 +47,13 @@ export class BotHandler {
     this.sessions = options.sessions ?? new SessionStore();
   }
 
-  async handleText(phone: string, text: string): Promise<string | null> {
+  async handleText(phone: string, text: string): Promise<BotReply | null> {
     const raw = text.trim();
     if (!raw) return null;
     try {
+      // A simple greeting always works, even before the number is connected.
+      if (GREETING_RE.test(raw)) return GREETING;
+
       // An unconnected owner starts by sending their connection ID from the dashboard.
       const connectionId = normalizeConnectionId(raw);
       if (connectionId) return await this.verifyConnection(phone, connectionId);
@@ -56,13 +72,13 @@ export class BotHandler {
           const done = /^\/?done(?:\s+([\s\S]+))?$/i.exec(raw);
           if (done) return await this.finishShopLink(ctx, phone, session, done[1]?.trim());
           const cmd = matchCommand(raw);
-          if (cmd?.name === 'help') return this.menu(ctx.account.businessName, '\nYou are still building a Shop Link. Send /done when ready, or /cancel to stop.');
+          if (cmd?.name === 'help') return this.menuReply(ctx.account.businessName, 'You are still building a Shop Link. Send /done when ready, or /cancel to stop.');
           if (cmd) return 'You are building a Shop Link. Send product photos or product lines, then /done <title>. Send /cancel to stop.';
           return await this.addProductLines(ctx, phone, session, raw);
         }
         if (session.kind === 'invoice_link') {
           const cmd = matchCommand(raw);
-          if (cmd?.name === 'help') return this.menu(ctx.account.businessName, '\nYou are creating an invoice link. Send the details, or /cancel to stop.');
+          if (cmd?.name === 'help') return this.menuReply(ctx.account.businessName, 'You are creating an invoice link. Send the details, or /cancel to stop.');
           if (cmd) return 'You are creating an invoice link. Send the invoice details, or /cancel to stop.';
           return await this.createInvoiceFromText(ctx, phone, raw);
         }
@@ -70,7 +86,16 @@ export class BotHandler {
 
       const cmd = matchCommand(raw);
       if (!cmd) {
-        return 'I did not understand that. Send /menu to see every command.\nYou can also send a product photo with a caption like "Rice 50kg - 45000".';
+        return {
+          text: [
+            '❌ *Action not recognized.*',
+            '',
+            'I could not match that to a command. Send a command from the list below, or send a product photo with a caption like "Rice 50kg - 45000".',
+            '',
+            this.menu(ctx.account.businessName),
+          ].join('\n'),
+          logo: true,
+        };
       }
       return await this.runCommand(cmd, ctx, phone);
     } catch (error) {
@@ -78,7 +103,7 @@ export class BotHandler {
     }
   }
 
-  async handleImage(input: { phone: string; photo: string; caption?: string }): Promise<string | null> {
+  async handleImage(input: { phone: string; photo: string; caption?: string }): Promise<BotReply | null> {
     const { phone, photo } = input;
     const caption = (input.caption ?? '').trim();
     try {
@@ -88,13 +113,17 @@ export class BotHandler {
         return 'You are creating an invoice link. Send the invoice details as text, or /cancel first.';
       }
 
-      const parsed = parseProductCaption(caption);
-      const draft = !parsed;
+      // A caption that says "draft" (or "draft <name>") always saves a draft.
+      // Photos without a clear name and price are saved as drafts too.
+      const draftCaption = parseDraftCaption(caption);
+      const parsed = draftCaption ? null : parseProductCaption(caption);
+      const draft = Boolean(draftCaption) || !parsed;
+      const draftName = draftCaption ? draftCaption.name : !parsed ? draftNameFromCaption(caption) : undefined;
       const res = await this.api.createProduct(
         phone,
         parsed
           ? { name: parsed.name, price: parsed.price, stock: parsed.stock ?? 0, photo, draft: false }
-          : { name: draftNameFromCaption(caption), photo, draft: true },
+          : { ...(draftName ? { name: draftName } : {}), photo, draft: true },
       );
       const product = res.product;
       const name = product?.name ?? parsed?.name ?? 'Draft product';
@@ -109,7 +138,7 @@ export class BotHandler {
           lines.push(`✅ Added *${name}* — ${naira(parsed.price)}${parsed.stock !== undefined ? ` · stock ${parsed.stock}` : ''}`);
           lines.push(`Live on your Space Link: ${res.spaceLink}`);
         } else {
-          lines.push(`📝 Saved *${name}* as a draft. The caption needs a product name and price to publish now.`);
+          lines.push(`📝 Saved *${name}* as a draft. Open Products in KashVero to add its name and price, then publish it.`);
         }
         lines.push('');
         lines.push(`${session.productIds.length} product(s) in this Shop Link${session.drafts ? ` (${session.drafts} draft${session.drafts === 1 ? '' : 's'})` : ''}.`);
@@ -122,35 +151,57 @@ export class BotHandler {
         if (res.emails?.count) message += `\n${this.newProductEmailLine(res.emails)}`;
         return message;
       }
-      return `📝 Saved *${name}* as a draft. The caption did not include a clear price.\nAdd a price with /price <product> <price>, then publish with /publish <product>.`;
+      return `📝 Saved *${name}* as a draft. The caption did not include a clear name and price.\nOpen Products in KashVero to add its name and price, then publish it. You can also use /price <product> <price> and /publish <product>.`;
     } catch (error) {
       return this.errorReply(error);
     }
   }
 
-  private async verifyConnection(phone: string, connectionId: string): Promise<string> {
+  private async verifyConnection(phone: string, connectionId: string): Promise<BotReply> {
     const res = await this.api.verify(connectionId, phone);
     const a = res.account;
     const name = a.ownerName.split(' ')[0] || 'there';
     const lines = [
       `✅ *Connected!*`,
       `Welcome ${name} — *${a.businessName}* is now linked to this WhatsApp number.`,
-      '',
-      `Your Space Link: ${a.spaceLink}`,
     ];
+    if (a.email) lines.push(`Account: ${a.email}`);
+    lines.push('', `Your Space Link: ${a.spaceLink}`);
     if (a.shopLinks.length) {
       lines.push('Your Shop Links:');
       for (const link of a.shopLinks.slice(0, 5)) lines.push(`• ${link.title}: ${link.url}`);
     }
+    try {
+      const ctx = await this.api.context(phone);
+      const s = ctx.stats;
+      lines.push(
+        '',
+        '📊 *Inventory overview*',
+        `• Products: ${s.products} total — ${s.activeProducts} live · ${s.draftProducts} draft${s.draftProducts === 1 ? '' : 's'}`,
+        `• Stock alerts: ${s.outOfStock} out of stock · ${s.lowStock} low on stock`,
+        `• Shop Links: ${s.links} total — ${s.activeLinks} active`,
+        `• Customers: ${s.customers}`,
+        `• Unpaid invoices: ${s.unpaidCount}${s.unpaidCount ? ` (${naira(s.unpaidTotal)})` : ''}`,
+        `• Available balance: ${naira(s.balance)}`,
+      );
+      if (ctx.lowStockItems.length) {
+        lines.push(
+          'Low stock items:',
+          ...ctx.lowStockItems.slice(0, 5).map((item) => `• ${item.name}: ${item.stock} left`),
+        );
+      }
+    } catch {
+      // The account is verified even if the overview cannot be loaded right now.
+    }
     lines.push('', this.menu(a.businessName));
-    return lines.join('\n');
+    return { text: lines.join('\n'), logo: true };
   }
 
-  private async runCommand(cmd: CommandMatch, ctx: BotContext, phone: string): Promise<string> {
+  private async runCommand(cmd: CommandMatch, ctx: BotContext, phone: string): Promise<BotReply> {
     const arg = cmd.arg.trim();
     switch (cmd.name) {
       case 'help':
-        return this.menu(ctx.account.businessName);
+        return this.menuReply(ctx.account.businessName, undefined, arg);
       case 'sales':
         return this.salesReply(ctx);
       case 'balance':
@@ -161,6 +212,10 @@ export class BotHandler {
         return await this.invoicesReply(phone, arg);
       case 'products':
         return await this.productsReply(phone);
+      case 'search':
+        return await this.searchReply(phone, arg);
+      case 'images':
+        return await this.imagesReply(phone, arg);
       case 'stock':
         return await this.stockReply(phone, arg);
       case 'add_product':
@@ -205,7 +260,7 @@ export class BotHandler {
       case 'email_reminder':
         return await this.emailInvoiceCommand(phone, ctx, arg, cmd.name === 'email_invoice' ? 'invoice' : 'reminder');
       default:
-        return this.menu(ctx.account.businessName);
+        return this.menuReply(ctx.account.businessName);
     }
   }
 
@@ -261,6 +316,60 @@ export class BotHandler {
   }
 
   // ---- Products ----
+
+  private async searchReply(phone: string, query: string): Promise<string> {
+    if (!query) return 'Use: /search <product>. Example: /search rice';
+    const res = await this.api.listProducts(phone);
+    const q = query.toLowerCase();
+    const matches = res.products.filter((p) =>
+      [p.name, p.group, p.description].some((value) => (value ?? '').toLowerCase().includes(q)),
+    );
+    if (!matches.length) return `No products match “${query}”. Send /products to see all your products.`;
+    const lines = [`🔎 *Search: ${query}* — ${matches.length} result${matches.length === 1 ? '' : 's'}`, ''];
+    for (const p of matches.slice(0, 15)) {
+      lines.push(
+        `• *${p.name}* — ${naira(p.price)} · stock ${p.stock}${p.stock <= 0 ? ' (out)' : ''}${p.active ? '' : ' · draft'}`,
+      );
+    }
+    if (matches.length > 15) lines.push(`…and ${matches.length - 15} more.`);
+    if (matches.length === 1 && matches[0].photo) lines.push('', `Send /images ${matches[0].name} to see its photo.`);
+    return lines.join('\n');
+  }
+
+  private async imagesReply(phone: string, arg: string): Promise<BotReply> {
+    const res = await this.api.listProducts(phone);
+    if (!res.products.length) return 'No products yet. Send a product photo with a caption like "Rice 50kg - 45000" or "draft".';
+    let matches = res.products;
+    if (arg) {
+      const found = this.resolveProduct(res.products, arg);
+      if (found.error || !found.product) return found.error ?? 'Product not found.';
+      matches = [found.product];
+    }
+    const withPhotos = matches.filter((p) => Boolean(p.photo));
+    if (!withPhotos.length) {
+      return arg && matches[0]
+        ? `*${matches[0].name}* has no photo yet. Send a product photo to add one.`
+        : 'No product photos yet. Send product photos to add them to your catalog.';
+    }
+    const shown = withPhotos.slice(0, arg ? 1 : 8);
+    const lines = [
+      `📸 *Product images* — ${shown.length} photo${shown.length === 1 ? '' : 's'}`,
+      '',
+      ...shown.map(
+        (p) =>
+          `• *${p.name}* — ${naira(p.price)} · stock ${p.stock}${p.active ? '' : ' · draft'}`,
+      ),
+    ];
+    if (withPhotos.length > shown.length) lines.push(`…and ${withPhotos.length - shown.length} more with photos.`);
+    lines.push('', 'Send /images <product> to show one product photo.');
+    return {
+      text: lines.join('\n'),
+      images: shown.map((p) => ({
+        url: p.photo as string,
+        caption: `${p.name} — ${naira(p.price)}${p.active ? '' : ' (draft)'}`,
+      })),
+    };
+  }
 
   private async productsReply(phone: string): Promise<string> {
     const res = await this.api.listProducts(phone);
@@ -703,21 +812,38 @@ export class BotHandler {
 
   // ---- Helpers ----
 
-  private menu(businessName?: string, extra?: string): string {
+  private menuReply(businessName?: string, extra?: string, section?: string): BotReply {
+    return { text: this.menu(businessName, extra, section), logo: true };
+  }
+
+  private menu(businessName?: string, extra?: string, section?: string): string {
+    const title = `*KashVero Assistant${businessName ? ` — ${businessName}` : ''}*`;
+    const rawSection = (section ?? '').trim().toLowerCase();
+    const key = rawSection ? (MENU_ALIASES[rawSection] ?? rawSection) : '';
+    if (key && MENU_SECTIONS[key]) {
+      const sec = MENU_SECTIONS[key];
+      const lines = [title, '', `📌 *${sec.title}*`, ''];
+      for (const item of sec.items) lines.push(`${item.command} — ${item.description}`);
+      lines.push('', 'Send /menu to see every command, or /menu products · finance · invoices · links for another section.');
+      if (extra) lines.push('', extra.trim());
+      return lines.join('\n');
+    }
+
+    let note = extra?.trim() ?? '';
+    if (rawSection) {
+      note = `Unknown menu section “${section}”. Use /menu products, /menu finance, /menu invoices or /menu links.${note ? `\n${note}` : ''}`;
+    }
     const lines = [
-      `*KashVero Assistant${businessName ? ` — ${businessName}` : ''}*`,
+      title,
       '',
-      'Send a product photo with a caption like "Rice 50kg - 45000" or "Ankara fabric | 12000 | 5". Photos without a clear name and price are saved as drafts.',
+      'Send a product photo with a caption like "Rice 50kg - 45000" or "Ankara fabric | 12000 | 5".',
+      'Send one or more photos with the caption "draft" to save them as drafts. Add their name and price later in Products.',
       '',
+      '📋 *All commands*',
     ];
     for (const item of MENU_ITEMS) lines.push(`${item.command} — ${item.description}`);
-    lines.push(
-      '',
-      'More product commands: /add product, /price, /publish, /draft, /delete product',
-      'More invoice commands: /invoices unpaid, /paid INV-1001 bank',
-      'More link commands: /space, /links, /pause link <title>, /resume link <title>',
-    );
-    if (extra) lines.push('', extra.trim());
+    lines.push('', 'Quick sections: /menu products · /menu finance · /menu invoices · /menu links');
+    if (note) lines.push('', note);
     return lines.join('\n');
   }
 

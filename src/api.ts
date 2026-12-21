@@ -67,6 +67,7 @@ export type BotProductSummary = {
   draft: boolean;
   description: string;
   hasPhoto: boolean;
+  photo?: string | null;
 };
 
 export type ProductListResponse = {

@@ -24,7 +24,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
     throw new Error('KASHERVO_API_URL must be a full URL, for example http://localhost:3000 or https://your-app.example');
   }
 
-  const apiKey = (env.KASHERVO_BOT_API_KEY ?? '').trim();
+  const apiKey = (env.KASHERVO_BOT_API_KEY || env.KASHERVO_WHATSAPP_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('KASHERVO_BOT_API_KEY is not set. Use the same value as KASHERVO_WHATSAPP_API_KEY on the KashVero website.');
   }
