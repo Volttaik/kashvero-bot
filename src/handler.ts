@@ -137,8 +137,10 @@ export class BotHandler {
         if (parsed) {
           lines.push(`✅ Added *${name}* — ${naira(parsed.price)}${parsed.stock !== undefined ? ` · stock ${parsed.stock}` : ''}`);
           lines.push(`Live on your Space Link: ${res.spaceLink}`);
+        } else if (draftCaption) {
+          lines.push(`📝 Photo saved as a draft — *${name}*. Open Products in KashVero to add its name and price, then publish it.`);
         } else {
-          lines.push(`📝 Saved *${name}* as a draft. Open Products in KashVero to add its name and price, then publish it.`);
+          lines.push(`📝 Photo saved as a draft — *${name}*. The caption needs a product name and price to publish now.`);
         }
         lines.push('');
         lines.push(`${session.productIds.length} product(s) in this Shop Link${session.drafts ? ` (${session.drafts} draft${session.drafts === 1 ? '' : 's'})` : ''}.`);
@@ -151,7 +153,10 @@ export class BotHandler {
         if (res.emails?.count) message += `\n${this.newProductEmailLine(res.emails)}`;
         return message;
       }
-      return `📝 Saved *${name}* as a draft. The caption did not include a clear name and price.\nOpen Products in KashVero to add its name and price, then publish it. You can also use /price <product> <price> and /publish <product>.`;
+      if (draftCaption) {
+        return `📝 Photo saved as a draft — *${name}*.\nOpen Products in KashVero to add its name and price, then publish it.`;
+      }
+      return `📝 Photo saved as a draft — *${name}*. The caption did not include a clear name and price.\nOpen Products in KashVero to add its name and price, then publish it. You can also use /price <product> <price> and /publish <product>.`;
     } catch (error) {
       return this.errorReply(error);
     }
