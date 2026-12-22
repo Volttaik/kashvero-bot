@@ -118,6 +118,7 @@ export const MENU_SECTIONS: Record<string, { title: string; items: MenuItem[] }>
       { command: '/publish <product>', description: 'Publish a draft to your Space Link' },
       { command: '/draft <product>', description: 'Move a product to drafts' },
       { command: '/delete <product>', description: 'Delete a product' },
+      { command: '/email new product', description: 'Email customers about a new product' },
     ],
   },
   finance: {

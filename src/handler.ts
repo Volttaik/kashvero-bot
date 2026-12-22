@@ -1,6 +1,6 @@
 import pino, { type Logger } from 'pino';
 import { ApiError, KashveroApi, type BotContext, type BotInvoiceSummary, type BotProductSummary, type EmailResponse } from './api.js';
-import { matchCommand, MENU_ALIASES, MENU_ITEMS, MENU_SECTIONS, type CommandMatch } from './commands.js';
+import { matchCommand, MENU_ALIASES, MENU_SECTIONS, type CommandMatch } from './commands.js';
 import {
   draftNameFromCaption,
   formatNaira as naira,
@@ -36,6 +36,8 @@ type DeliveryLike = { count: number; delivered: number; configured: boolean };
 type ProductMatch = { product?: BotProductSummary; error?: string };
 
 /** Handles one owner message at a time. Kept separate from Baileys so it can be tested. */
+const SECTION_ICONS: Record<string, string> = { products: '📦', finance: '💰', invoices: '📄', links: '🔗' };
+
 export class BotHandler {
   private readonly api: KashveroApi;
   private readonly logger: Logger;
@@ -822,32 +824,31 @@ export class BotHandler {
   }
 
   private menu(businessName?: string, extra?: string, section?: string): string {
-    const title = `*KashVero Assistant${businessName ? ` — ${businessName}` : ''}*`;
+    const rule = '━━━━━━━━━━━━━━';
     const rawSection = (section ?? '').trim().toLowerCase();
     const key = rawSection ? (MENU_ALIASES[rawSection] ?? rawSection) : '';
     if (key && MENU_SECTIONS[key]) {
       const sec = MENU_SECTIONS[key];
-      const lines = [title, '', `📌 *${sec.title}*`, ''];
-      for (const item of sec.items) lines.push(`${item.command} — ${item.description}`);
-      lines.push('', 'Send /menu to see every command, or /menu products · finance · invoices · links for another section.');
+      const lines = [`${SECTION_ICONS[key]} *${sec.title}*`, rule];
+      for (const item of sec.items) lines.push(`▸ *${item.command}*`, `     ${item.description}`);
+      lines.push(rule, '↩ Back to the main menu: /menu');
       if (extra) lines.push('', extra.trim());
       return lines.join('\n');
     }
 
     let note = extra?.trim() ?? '';
     if (rawSection) {
-      note = `Unknown menu section “${section}”. Use /menu products, /menu finance, /menu invoices or /menu links.${note ? `\n${note}` : ''}`;
+      note = `Unknown menu section “${section}”. Use one of the options below.${note ? `\n${note}` : ''}`;
     }
     const lines = [
-      title,
-      '',
-      'Send a product photo with a caption like "Rice 50kg - 45000" or "Ankara fabric | 12000 | 5".',
-      'Send one or more photos with the caption "draft" to save them as drafts. Add their name and price later in Products.',
-      '',
-      '📋 *All commands*',
+      `🛍️ *KashVero Assistant*${businessName ? `  |  ${businessName}` : ''}`,
+      rule,
+      ...Object.keys(MENU_SECTIONS).map((k) => `${SECTION_ICONS[k]} *${MENU_SECTIONS[k].title.replace(/ commands$/i, '')}*  →  /menu ${k}`),
+      rule,
+      '📸 *Add:* photo + caption `Rice 50kg - 45000`',
+      '🗂 *Draft:* photo + caption `draft`',
+      '🔍 *Find:* /search rice',
     ];
-    for (const item of MENU_ITEMS) lines.push(`${item.command} — ${item.description}`);
-    lines.push('', 'Quick sections: /menu products · /menu finance · /menu invoices · /menu links');
     if (note) lines.push('', note);
     return lines.join('\n');
   }
