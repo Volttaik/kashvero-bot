@@ -29,7 +29,23 @@ export const GREETING = [
 const GREETING_RE = /^(?:hi+|hello+|hey+|hiya|howdy|good\s+(?:morning|afternoon|evening))(?:[\s,!.]*(?:there|kashvero|bot))?[!.]*$/i;
 
 export type BotReplyImage = { url: string; caption?: string };
-export type BotReply = string | { text?: string; logo?: boolean; images?: BotReplyImage[] };
+export type BotReplyListRow = { id: string; title: string; description?: string };
+export type BotReplyList = {
+  /** Text on the list button, for example "Open menu". */
+  buttonText: string;
+  title?: string;
+  sections: { title: string; rows: BotReplyListRow[] }[];
+};
+export type BotReplyButton = { id: string; label: string };
+export type BotReply = string | {
+  text?: string;
+  logo?: boolean;
+  images?: BotReplyImage[];
+  /** WhatsApp list picker (single select) shown under the message. */
+  list?: BotReplyList;
+  /** Up to 3 quick reply buttons. */
+  buttons?: BotReplyButton[];
+};
 
 type DeliveryLike = { count: number; delivered: number; configured: boolean };
 
@@ -37,6 +53,39 @@ type ProductMatch = { product?: BotProductSummary; error?: string };
 
 /** Handles one owner message at a time. Kept separate from Baileys so it can be tested. */
 const SECTION_ICONS: Record<string, string> = { products: '📦', finance: '💰', invoices: '📄', links: '🔗' };
+
+const SECTION_SHORT: Record<string, string> = { products: 'Products', finance: 'Finance', invoices: 'Invoices', links: 'Links' };
+
+const SECTION_DESCRIPTIONS: Record<string, string> = {
+  products: 'Products, stock, prices and photos',
+  finance: 'Sales, balance and who owes you',
+  invoices: 'Invoices, payment links and reminders',
+  links: 'Space Link and Shop Links',
+};
+
+/** Clips text to WhatsApp's interactive limits. */
+function clip(text: string, max: number): string {
+  const clean = text.trim();
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+}
+
+/** Turns a documented command like "/price <product> <price>" into a tappable command id. */
+function commandId(command: string): string {
+  return command.replace(/\s*<[^>]+>/g, '').replace(/\s*\[[^\]]+\]/g, '').trim();
+}
+
+/** Full plain-text fallback for a list picker, used when interactive messages are not supported. */
+export function listFallback(list: BotReplyList): string {
+  const lines: string[] = [];
+  for (const section of list.sections) {
+    lines.push(`*${section.title}*`);
+    for (const row of section.rows) {
+      lines.push(`• ${row.title}${row.description ? ` — ${row.description}` : ''}`);
+    }
+    lines.push('');
+  }
+  return lines.join('\n').trim();
+}
 
 export class BotHandler {
   private readonly api: KashveroApi;
@@ -88,16 +137,10 @@ export class BotHandler {
 
       const cmd = matchCommand(raw);
       if (!cmd) {
-        return {
-          text: [
-            '❌ *Action not recognized.*',
-            '',
-            'I could not match that to a command. Send a command from the list below, or send a product photo with a caption like "Rice 50kg - 45000".',
-            '',
-            this.menu(ctx.account.businessName),
-          ].join('\n'),
-          logo: true,
-        };
+        return this.menuReply(
+          ctx.account.businessName,
+          'I could not match that to a command. Open the menu, or send a product photo with a caption like "Rice 50kg - 45000".',
+        );
       }
       return await this.runCommand(cmd, ctx, phone);
     } catch (error) {
@@ -184,24 +227,30 @@ export class BotHandler {
       lines.push(
         '',
         '📊 *Inventory overview*',
-        `• Products: ${s.products} total — ${s.activeProducts} live · ${s.draftProducts} draft${s.draftProducts === 1 ? '' : 's'}`,
-        `• Stock alerts: ${s.outOfStock} out of stock · ${s.lowStock} low on stock`,
-        `• Shop Links: ${s.links} total — ${s.activeLinks} active`,
-        `• Customers: ${s.customers}`,
-        `• Unpaid invoices: ${s.unpaidCount}${s.unpaidCount ? ` (${naira(s.unpaidTotal)})` : ''}`,
-        `• Available balance: ${naira(s.balance)}`,
+        '',
+        `• Products: *${s.products}* — ${s.activeProducts} live · ${s.draftProducts} draft${s.draftProducts === 1 ? '' : 's'}`,
+        `• Stock alerts: *${s.outOfStock}* out of stock · *${s.lowStock}* low on stock`,
+        `• Shop Links: *${s.links}* — ${s.activeLinks} active`,
+        `• Customers: *${s.customers}*`,
+        `• Unpaid invoices: *${s.unpaidCount}*${s.unpaidCount ? ` (${naira(s.unpaidTotal)})` : ''}`,
+        `• Available balance: *${naira(s.balance)}*`,
       );
       if (ctx.lowStockItems.length) {
         lines.push(
-          'Low stock items:',
-          ...ctx.lowStockItems.slice(0, 5).map((item) => `• ${item.name}: ${item.stock} left`),
+          '',
+          '⚠️ *Low stock items*',
+          ...ctx.lowStockItems.slice(0, 5).map((item) => `• ${item.name} — ${item.stock} left`),
         );
       }
     } catch {
       // The account is verified even if the overview cannot be loaded right now.
     }
-    lines.push('', this.menu(a.businessName));
-    return { text: lines.join('\n'), logo: true };
+    const menu = this.menuReply(a.businessName);
+    return {
+      text: lines.join('\n'),
+      logo: true,
+      list: typeof menu === 'object' ? menu.list : undefined,
+    };
   }
 
   private async runCommand(cmd: CommandMatch, ctx: BotContext, phone: string): Promise<BotReply> {
@@ -277,33 +326,39 @@ export class BotHandler {
     const s = ctx.stats;
     return [
       `📊 *Sales today*`,
-      `Money received: ${naira(s.salesToday)}`,
-      `Orders today: ${s.ordersToday}`,
-      `Unpaid invoices: ${s.unpaidCount} (${naira(s.unpaidTotal)})`,
-      `Available balance: ${naira(s.balance)}`,
-      ctx.plan.emailActive ? `Email plan: active${ctx.plan.renewsAt ? ` until ${ctx.plan.renewsAt.slice(0, 10)}` : ''}` : 'Email plan: off',
+      '',
+      `• Money received: *${naira(s.salesToday)}*`,
+      `• Orders today: *${s.ordersToday}*`,
+      `• Unpaid invoices: *${s.unpaidCount}*${s.unpaidCount ? ` (${naira(s.unpaidTotal)})` : ''}`,
+      `• Available balance: *${naira(s.balance)}*`,
+      '',
+      ctx.plan.emailActive ? `✉️ Email plan: active${ctx.plan.renewsAt ? ` until ${ctx.plan.renewsAt.slice(0, 10)}` : ''}` : '✉️ Email plan: off',
     ].join('\n');
   }
 
   private balanceReply(ctx: BotContext): string {
     const s = ctx.stats;
-    const lines = [`💰 *Available balance: ${naira(s.balance)}*`];
-    if (s.pendingWithdrawals > 0) lines.push(`Withdrawals pending: ${naira(s.pendingWithdrawals)}`);
-    if (s.unpaidTotal > 0) lines.push(`Still to collect: ${naira(s.unpaidTotal)} from ${s.unpaidCount} unpaid invoice(s)`);
-    if (s.bankAccounts === 0) lines.push('No bank account added yet. Add one in KashVero to request a payout.');
+    const lines = [`💰 *Available balance*`, '', `*${naira(s.balance)}*`];
+    const details: string[] = [];
+    if (s.pendingWithdrawals > 0) details.push(`• Pending withdrawals: ${naira(s.pendingWithdrawals)}`);
+    if (s.unpaidTotal > 0) details.push(`• Still to collect: ${naira(s.unpaidTotal)} from ${s.unpaidCount} unpaid invoice${s.unpaidCount === 1 ? '' : 's'}`);
+    if (details.length) lines.push('', ...details);
+    if (s.bankAccounts === 0) lines.push('', 'No bank account yet. Add one in KashVero to request a payout.');
     return lines.join('\n');
   }
 
   private async owingReply(phone: string, ctx: BotContext): Promise<string> {
     const res = await this.api.listInvoices(phone, 'unpaid');
     if (!res.invoices.length) return '✅ No unpaid invoices. Everyone is settled.';
-    const lines = [`💸 *Unpaid invoices* — ${naira(ctx.stats.unpaidTotal)} outstanding`, ''];
-    for (const inv of res.invoices.slice(0, 8)) {
-      lines.push(`• *${inv.invoiceNumber}* — ${inv.customer}: ${naira(inv.total)}${inv.due ? ` · due ${inv.due}` : ''}`);
-      lines.push(`  ${inv.url}`);
-    }
-    if (res.count > 8) lines.push(`…and ${res.count - 8} more. Send /invoices unpaid.`);
-    lines.push('', 'Record a payment with /paid <invoice number> bank|cash|card|ussd.');
+    const lines = [`💸 *Unpaid invoices*`, `${naira(ctx.stats.unpaidTotal)} outstanding · ${res.count} invoice${res.count === 1 ? '' : 's'}`, ''];
+    res.invoices.slice(0, 8).forEach((inv, i) => {
+      lines.push(`${i + 1}. *${inv.invoiceNumber}* · ${naira(inv.total)}`);
+      lines.push(`   ${inv.customer}${inv.due ? ` · due ${inv.due}` : ''}`);
+      lines.push(`   ${inv.url}`);
+      lines.push('');
+    });
+    if (res.count > 8) lines.push(`…and ${res.count - 8} more. Send /invoices unpaid.`, '');
+    lines.push('Record a payment: /paid <invoice number> bank|cash|card|ussd');
     return lines.join('\n');
   }
 
@@ -312,12 +367,13 @@ export class BotHandler {
     if (!['all', 'unpaid', 'paid'].includes(filter)) return 'Use /invoices, /invoices unpaid or /invoices paid.';
     const res = await this.api.listInvoices(phone, filter);
     if (!res.invoices.length) return `No invoices found (${filter}). Create one with /create invoice link.`;
-    const lines = [`🧾 *Invoices — ${filter}* (${res.count})`, ''];
-    for (const inv of res.invoices.slice(0, 8)) {
-      const details = inv.participant ? ' · customer details in' : '';
-      lines.push(`• *${inv.invoiceNumber}* — ${inv.customer} — ${naira(inv.total)} — ${inv.status}${details}`);
-      lines.push(`  ${inv.url}`);
-    }
+    const lines = [`🧾 *Invoices* · ${filter} · ${res.count}`, ''];
+    res.invoices.slice(0, 8).forEach((inv, i) => {
+      lines.push(`${i + 1}. *${inv.invoiceNumber}* · ${inv.status} · ${naira(inv.total)}`);
+      lines.push(`   ${inv.customer}${inv.participant ? ' · customer details in' : ''}`);
+      lines.push(`   ${inv.url}`);
+      lines.push('');
+    });
     if (res.count > 8) lines.push(`…and ${res.count - 8} more.`);
     return lines.join('\n');
   }
@@ -385,18 +441,22 @@ export class BotHandler {
     }
     const active = res.products.filter((p) => p.active);
     const drafts = res.products.filter((p) => !p.active);
-    const lines = [`📦 *Products* — ${active.length} live · ${drafts.length} draft${drafts.length === 1 ? '' : 's'}`, ''];
-    for (const p of active.slice(0, 15)) {
-      lines.push(`• ${p.name} — ${naira(p.price)} · stock ${p.stock}${p.stock <= 0 ? ' (out)' : ''}`);
-    }
+    const lines = [`📦 *Products*`, `${active.length} live · ${drafts.length} draft${drafts.length === 1 ? '' : 's'}`, ''];
+    active.slice(0, 15).forEach((p, i) => {
+      lines.push(`${i + 1}. *${p.name}*`);
+      lines.push(`   ${naira(p.price)}${p.stock <= 0 ? ' · out of stock' : ` · stock ${p.stock}`}`);
+    });
     if (active.length > 15) lines.push(`…and ${active.length - 15} more live products.`);
     if (drafts.length) {
-      lines.push('', '📝 *Drafts*');
-      for (const p of drafts.slice(0, 10)) lines.push(`• ${p.name}${p.price > 0 ? ` — ${naira(p.price)}` : ' — no price'}`);
+      lines.push('', `📝 *Drafts* (${drafts.length})`);
+      drafts.slice(0, 10).forEach((p, i) => {
+        lines.push(`${i + 1}. *${p.name}*`);
+        lines.push(`   ${p.price > 0 ? naira(p.price) : 'No price yet'}`);
+      });
       if (drafts.length > 10) lines.push(`…and ${drafts.length - 10} more drafts.`);
-      lines.push('Publish a draft with /publish <product> after adding a price.');
+      lines.push('', 'Publish a draft with /publish <product> after adding a price.');
     }
-    lines.push('', `Space Link: ${res.spaceLink}`);
+    lines.push('', `🔗 Space Link: ${res.spaceLink}`);
     return lines.join('\n');
   }
 
@@ -658,13 +718,21 @@ export class BotHandler {
 
   private async linksReply(phone: string): Promise<string> {
     const res = await this.api.listLinks(phone);
-    const lines = [`🔗 *Your links*`, `Space Link (${res.spaceLink.activeProducts} live · ${res.spaceLink.draftProducts} drafts):`, res.spaceLink.url, ''];
+    const lines = [
+      `🔗 *Your links*`,
+      '',
+      '🏪 *Space Link*',
+      `${res.spaceLink.activeProducts} live · ${res.spaceLink.draftProducts} draft${res.spaceLink.draftProducts === 1 ? '' : 's'}`,
+      res.spaceLink.url,
+      '',
+    ];
     if (res.links.length) {
-      lines.push('Shop Links:');
-      for (const link of res.links) {
-        lines.push(`• ${link.title} — ${link.active ? 'Open' : 'Paused'} · ${link.productCount} product(s)`);
-        lines.push(`  ${link.url}`);
-      }
+      lines.push(`🛍️ *Shop Links* (${res.links.length})`);
+      res.links.forEach((link, i) => {
+        lines.push('', `${i + 1}. *${link.title}* · ${link.active ? 'Open' : 'Paused'}`);
+        lines.push(`   ${link.productCount} product${link.productCount === 1 ? '' : 's'}`);
+        lines.push(`   ${link.url}`);
+      });
     } else {
       lines.push('No Shop Links yet. Use /create shop link to make one.');
     }
@@ -674,13 +742,15 @@ export class BotHandler {
   private async spaceReply(ctx: BotContext): Promise<string> {
     const res = await this.api.listLinks(ctx.account.phone);
     return [
-      `🔗 *Space Link — ${ctx.account.businessName}*`,
+      `🔗 *Space Link*`,
+      `_${ctx.account.businessName}_`,
+      '',
       res.spaceLink.url,
-      `${res.spaceLink.activeProducts} live product(s)${res.spaceLink.draftProducts ? ` · ${res.spaceLink.draftProducts} draft(s)` : ''}`,
-      res.spaceLink.draftProducts ? 'Drafts stay hidden until you publish them.' : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+      '',
+      `• Live products: *${res.spaceLink.activeProducts}*`,
+      `• Drafts: *${res.spaceLink.draftProducts}*`,
+      ...(res.spaceLink.draftProducts ? ['', 'Drafts stay hidden until you publish them.'] : []),
+    ].join('\n');
   }
 
   private async setLinkActive(ctx: BotContext, phone: string, arg: string, active: boolean): Promise<string> {
@@ -820,37 +890,63 @@ export class BotHandler {
   // ---- Helpers ----
 
   private menuReply(businessName?: string, extra?: string, section?: string): BotReply {
-    return { text: this.menu(businessName, extra, section), logo: true };
-  }
-
-  private menu(businessName?: string, extra?: string, section?: string): string {
-    const rule = '━━━━━━━━━━━━━━';
     const rawSection = (section ?? '').trim().toLowerCase();
     const key = rawSection ? (MENU_ALIASES[rawSection] ?? rawSection) : '';
     if (key && MENU_SECTIONS[key]) {
       const sec = MENU_SECTIONS[key];
-      const lines = [`${SECTION_ICONS[key]} *${sec.title}*`, rule];
-      for (const item of sec.items) lines.push(`▸ *${item.command}*`, `     ${item.description}`);
-      lines.push(rule, '↩ Back to the main menu: /menu');
-      if (extra) lines.push('', extra.trim());
-      return lines.join('\n');
+      const rows: BotReplyListRow[] = sec.items.map((item) => ({
+        id: commandId(item.command),
+        title: clip(item.command, 24),
+        description: clip(item.description, 72),
+      }));
+      const text = [
+        `${SECTION_ICONS[key]} *${sec.title}*`,
+        '',
+        'Pick a command below, or type it.',
+        ...(extra?.trim() ? ['', extra.trim()] : []),
+      ].join('\n');
+      return {
+        text,
+        logo: true,
+        list: {
+          buttonText: 'Choose a command',
+          title: clip(sec.title, 24),
+          sections: [
+            { title: clip(sec.title, 24), rows },
+            { title: 'Navigation', rows: [{ id: '/menu', title: 'Main menu', description: 'Back to all sections' }] },
+          ],
+        },
+      };
     }
 
     let note = extra?.trim() ?? '';
     if (rawSection) {
-      note = `Unknown menu section “${section}”. Use one of the options below.${note ? `\n${note}` : ''}`;
+      note = `Unknown menu section “${section}”. Pick a section below.${note ? `\n${note}` : ''}`;
     }
-    const lines = [
-      `🛍️ *KashVero Assistant*${businessName ? `  |  ${businessName}` : ''}`,
-      rule,
-      ...Object.keys(MENU_SECTIONS).map((k) => `${SECTION_ICONS[k]} *${MENU_SECTIONS[k].title.replace(/ commands$/i, '')}*  →  /menu ${k}`),
-      rule,
-      '📸 *Add:* photo + caption `Rice 50kg - 45000`',
-      '🗂 *Draft:* photo + caption `draft`',
-      '🔍 *Find:* /search rice',
-    ];
-    if (note) lines.push('', note);
-    return lines.join('\n');
+    const rows: BotReplyListRow[] = Object.keys(MENU_SECTIONS).map((k) => ({
+      id: `/menu ${k}`,
+      title: clip(`${SECTION_ICONS[k]} ${SECTION_SHORT[k] ?? MENU_SECTIONS[k].title.replace(/ commands$/i, '')}`, 24),
+      description: SECTION_DESCRIPTIONS[k] ?? '',
+    }));
+    rows.push(
+      { id: '/products', title: '📦 Product list', description: 'See live products, drafts and stock' },
+      { id: '/links', title: '🔗 My links', description: 'See your Space Link and Shop Links' },
+    );
+    const text = [
+      `🛍️ *KashVero Assistant*`,
+      ...(businessName ? [`_${businessName}_`] : []),
+      '',
+      note || 'What do you want to do? Open the menu below, or type a command.',
+    ].join('\n');
+    return {
+      text,
+      logo: true,
+      list: {
+        buttonText: 'Open menu',
+        title: 'Main menu',
+        sections: [{ title: 'KashVero menu', rows }],
+      },
+    };
   }
 
   private findProducts(products: BotProductSummary[], query: string): BotProductSummary[] {

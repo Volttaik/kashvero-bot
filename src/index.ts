@@ -6,7 +6,10 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  generateWAMessageFromContent,
   makeCacheableSignalKeyStore,
+  prepareWAMessageMedia,
+  proto,
   useMultiFileAuthState,
   type WAMessage,
 } from '@whiskeysockets/baileys';
@@ -15,7 +18,7 @@ import qrcode from 'qrcode-terminal';
 import sharp from 'sharp';
 import { KashveroApi, type BotControlCommand, type BotMessageLogInput, type BotPresenceState } from './api.js';
 import { loadConfig } from './config.js';
-import { BotHandler, type BotReply, type BotReplyImage } from './handler.js';
+import { BotHandler, listFallback, type BotReply, type BotReplyImage, type BotReplyList } from './handler.js';
 import { normalizePhone } from './parser.js';
 
 const config = loadConfig();
@@ -226,6 +229,102 @@ async function sendLoggedImage(
   logMessage({ direction: 'out', phone, kind, body: caption ? `[Photo] ${caption}` : '[Photo]' });
 }
 
+function clipText(text: string, max: number): string {
+  const clean = text.trim();
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+}
+
+type InteractiveButton = { name: string; buttonParamsJson: string };
+
+function buildInteractiveButtons(reply: { list?: BotReplyList; buttons?: { id: string; label: string }[] }): InteractiveButton[] {
+  const buttons: InteractiveButton[] = [];
+  if (reply.list) {
+    buttons.push({
+      name: 'single_select',
+      buttonParamsJson: JSON.stringify({
+        title: clipText(reply.list.title || reply.list.buttonText, 24),
+        sections: reply.list.sections.map((section) => ({
+          title: clipText(section.title, 24),
+          rows: section.rows.map((row) => ({
+            id: row.id.slice(0, 200),
+            title: clipText(row.title, 24),
+            description: clipText(row.description ?? '', 72),
+          })),
+        })),
+      }),
+    });
+  }
+  for (const button of (reply.buttons ?? []).slice(0, 3)) {
+    buttons.push({
+      name: 'quick_reply',
+      buttonParamsJson: JSON.stringify({ display_text: clipText(button.label, 20), id: button.id }),
+    });
+  }
+  return buttons;
+}
+
+/**
+ * Sends a native WhatsApp interactive menu with the KashVero logo as its header.
+ * Returns false when the message could not be sent, so the caller can use plain text.
+ */
+async function sendInteractiveReply(
+  sock: BotSocket,
+  jid: string,
+  phone: string,
+  reply: { text?: string; logo?: boolean; list?: BotReplyList; buttons?: { id: string; label: string }[] },
+): Promise<boolean> {
+  const buttons = buildInteractiveButtons(reply);
+  if (!buttons.length) return false;
+  const body = (reply.text ?? '').trim() || 'KashVero Assistant';
+
+  let header = proto.Message.InteractiveMessage.Header.create({ title: '', subtitle: '', hasMediaAttachment: false });
+  if (reply.logo) {
+    const logo = await loadBotLogo();
+    if (logo) {
+      try {
+        const media = await prepareWAMessageMedia({ image: logo }, { upload: sock.waUploadToServer });
+        const imageMessage = (media as { imageMessage?: proto.Message.IImageMessage | null } | undefined)?.imageMessage;
+        if (imageMessage) {
+          header = proto.Message.InteractiveMessage.Header.create({ title: '', subtitle: '', hasMediaAttachment: true, imageMessage });
+        }
+      } catch (error) {
+        logger.warn({ err: errorText(error) }, 'Could not add the KashVero logo to the menu');
+      }
+    }
+  }
+
+  const content = {
+    viewOnceMessage: {
+      message: {
+        messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
+        interactiveMessage: proto.Message.InteractiveMessage.create({
+          header,
+          body: proto.Message.InteractiveMessage.Body.create({ text: body }),
+          footer: proto.Message.InteractiveMessage.Footer.create({ text: 'KashVero Assistant' }),
+          nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({ buttons }),
+        }),
+      },
+    },
+  };
+  const msg = generateWAMessageFromContent(jid, content as unknown as Parameters<typeof generateWAMessageFromContent>[1], {
+    userJid: sock.user?.id ?? jid,
+  });
+  await sock.relayMessage(jid, msg.message!, msg.key.id ? { messageId: msg.key.id } : {});
+  logMessage({ direction: 'out', phone, kind: 'reply', body: `${body}\n[Interactive menu]` });
+  return true;
+}
+
+function interactiveFallbackText(reply: { text?: string; list?: BotReplyList; buttons?: { id: string; label: string }[] }): string {
+  const parts: string[] = [];
+  const text = (reply.text ?? '').trim();
+  if (text) parts.push(text);
+  if (reply.list) parts.push(listFallback(reply.list));
+  if (reply.buttons?.length) {
+    parts.push(reply.buttons.map((button) => `• ${button.label} → ${button.id}`).join('\n'));
+  }
+  return parts.join('\n\n');
+}
+
 async function sendReply(sock: BotSocket, jid: string, phone: string, reply: BotReply): Promise<void> {
   if (typeof reply === 'string') {
     await sendLoggedText(sock, jid, phone, reply);
@@ -235,7 +334,16 @@ async function sendReply(sock: BotSocket, jid: string, phone: string, reply: Bot
   const text = (reply.text ?? '').trim();
   let textSent = false;
 
-  if (reply.logo) {
+  // Menus go out as WhatsApp interactive lists with the logo on top, like a native bot menu.
+  if (reply.list || reply.buttons) {
+    try {
+      if (await sendInteractiveReply(sock, jid, phone, reply)) textSent = true;
+    } catch (error) {
+      logger.warn({ err: errorText(error) }, 'Interactive menu failed. Sending plain text instead.');
+    }
+  }
+
+  if (reply.logo && !textSent) {
     const logo = await loadBotLogo();
     if (logo) {
       try {
@@ -252,7 +360,10 @@ async function sendReply(sock: BotSocket, jid: string, phone: string, reply: Bot
     }
   }
 
-  if (text && !textSent) await sendLoggedText(sock, jid, phone, text);
+  if (!textSent) {
+    const fallback = interactiveFallbackText(reply);
+    if (fallback) await sendLoggedText(sock, jid, phone, fallback);
+  }
 
   for (const item of reply.images ?? []) {
     try {
@@ -291,6 +402,44 @@ function isDuplicate(id: string | null | undefined): boolean {
   if (seenMessages.has(id)) return true;
   seenMessages.set(id, now);
   return false;
+}
+
+type InteractiveBits = {
+  conversation?: string | null;
+  extendedTextMessage?: { text?: string | null } | null;
+  interactiveResponseMessage?: {
+    body?: { text?: string | null } | null;
+    nativeFlowResponseMessage?: { paramsJson?: string | null; name?: string | null } | null;
+  } | null;
+  listResponseMessage?: { title?: string | null; singleSelectReply?: { selectedRowId?: string | null } | null } | null;
+  buttonsResponseMessage?: { selectedButtonId?: string | null; selectedDisplayText?: string | null } | null;
+  templateButtonReplyMessage?: { selectedId?: string | null; selectedDisplayText?: string | null } | null;
+};
+
+/** Reads normal text, button taps and list picks into one command string. */
+function messageText(message: MsgContent): string {
+  const m = message as unknown as InteractiveBits;
+  const interactive = m.interactiveResponseMessage;
+  if (interactive) {
+    const raw = interactive.nativeFlowResponseMessage?.paramsJson;
+    if (raw) {
+      try {
+        const data = JSON.parse(raw) as { id?: unknown; selectedId?: unknown; selected_id?: unknown; list_reply_id?: unknown };
+        const id = data.id ?? data.selectedId ?? data.selected_id ?? data.list_reply_id;
+        if (typeof id === 'string' && id.trim()) return id;
+      } catch {
+        // The response was not JSON. Fall through to the body text.
+      }
+    }
+    return interactive.body?.text ?? '';
+  }
+  const list = m.listResponseMessage;
+  if (list) return list.singleSelectReply?.selectedRowId ?? list.title ?? '';
+  const button = m.buttonsResponseMessage;
+  if (button) return button.selectedButtonId ?? button.selectedDisplayText ?? '';
+  const template = m.templateButtonReplyMessage;
+  if (template) return template.selectedId ?? template.selectedDisplayText ?? '';
+  return m.conversation ?? m.extendedTextMessage?.text ?? '';
 }
 
 async function processMessage(sock: BotSocket, msg: WAMessage): Promise<void> {
@@ -333,7 +482,7 @@ async function processMessage(sock: BotSocket, msg: WAMessage): Promise<void> {
     return;
   }
 
-  const text = message.conversation ?? message.extendedTextMessage?.text ?? '';
+  const text = messageText(message);
   if (!text.trim()) {
     if (message.documentMessage) {
       await sendLoggedText(
